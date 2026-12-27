@@ -4,7 +4,6 @@ use crate::{
     models::escrow::{CreateEscrowRequest, EscrowActionRequest},
     services::{
         escrow::{EscrowAction, EscrowService},
-        soroban::SorobanService,
         stellar::StellarService,
         transaction::TransactionService,
     },
@@ -77,10 +76,9 @@ pub async fn build_release_escrow(
 ) -> AppResult<Json<Value>> {
     let svc = EscrowService::new(state.pool.clone());
     let stellar = StellarService::new(&state.config.horizon_url);
-    let soroban = SorobanService::new(&state.config.soroban_rpc_url);
 
     let xdr = svc
-        .build_action_tx(&state.config, &stellar, &soroban, id, EscrowAction::Release, &req)
+        .build_action_tx(&state.config, &stellar, &state.soroban, id, EscrowAction::Release, &req)
         .await?;
 
     Ok(Json(json!({ "success": true, "data": { "xdr": xdr } })))
@@ -97,11 +95,10 @@ pub async fn release_escrow(
     Json(req): Json<SignedActionRequest>,
 ) -> AppResult<Json<Value>> {
     let svc = EscrowService::new(state.pool.clone());
-    let soroban = SorobanService::new(&state.config.soroban_rpc_url);
     let tx_svc = TransactionService::new(state.pool.clone());
 
     let escrow = svc
-        .submit_signed_action(&soroban, &tx_svc, id, EscrowAction::Release, &req.signed_xdr)
+        .submit_signed_action(&state.soroban, &tx_svc, id, EscrowAction::Release, &req.signed_xdr)
         .await?;
 
     Ok(Json(json!({ "success": true, "data": escrow })))
@@ -118,10 +115,9 @@ pub async fn build_refund_escrow(
 ) -> AppResult<Json<Value>> {
     let svc = EscrowService::new(state.pool.clone());
     let stellar = StellarService::new(&state.config.horizon_url);
-    let soroban = SorobanService::new(&state.config.soroban_rpc_url);
 
     let xdr = svc
-        .build_action_tx(&state.config, &stellar, &soroban, id, EscrowAction::Refund, &req)
+        .build_action_tx(&state.config, &stellar, &state.soroban, id, EscrowAction::Refund, &req)
         .await?;
 
     Ok(Json(json!({ "success": true, "data": { "xdr": xdr } })))
@@ -137,11 +133,10 @@ pub async fn refund_escrow(
     Json(req): Json<SignedActionRequest>,
 ) -> AppResult<Json<Value>> {
     let svc = EscrowService::new(state.pool.clone());
-    let soroban = SorobanService::new(&state.config.soroban_rpc_url);
     let tx_svc = TransactionService::new(state.pool.clone());
 
     let escrow = svc
-        .submit_signed_action(&soroban, &tx_svc, id, EscrowAction::Refund, &req.signed_xdr)
+        .submit_signed_action(&state.soroban, &tx_svc, id, EscrowAction::Refund, &req.signed_xdr)
         .await?;
 
     Ok(Json(json!({ "success": true, "data": escrow })))

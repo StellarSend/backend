@@ -30,6 +30,7 @@ pub use config::Config;
 pub struct AppState {
     pub pool: PgPool,
     pub config: Config,
+    pub soroban: services::soroban::SorobanService,
     pub loop_health: BackgroundLoopHealth,
 }
 
@@ -105,9 +106,11 @@ async fn main() -> Result<()> {
     let pool = db::create_pool(&config).await?;
     db::run_migrations(&pool).await?;
 
+    let soroban = services::soroban::SorobanService::new(&config.soroban_rpc_url);
     let state = Arc::new(AppState {
         pool,
         config: config.clone(),
+        soroban,
         loop_health: BackgroundLoopHealth::default(),
     });
 
@@ -291,17 +294,16 @@ async fn run_keeper_loop(state: Arc<AppState>) {
         let pass_state = state.clone();
         let pass_result = run_isolated_pass(async move {
             use services::{
-                soroban::SorobanService, stellar::StellarService,
-                subscription::SubscriptionService, transaction::TransactionService,
+                stellar::StellarService, subscription::SubscriptionService,
+                transaction::TransactionService,
             };
 
             let sub_svc = SubscriptionService::new(pass_state.pool.clone());
             let stellar = StellarService::new(&pass_state.config.horizon_url);
-            let soroban = SorobanService::new(&pass_state.config.soroban_rpc_url);
             let tx_svc = TransactionService::new(pass_state.pool.clone());
 
             sub_svc
-                .run_due_executions(&pass_state.config, &stellar, &soroban, &tx_svc)
+                .run_due_executions(&pass_state.config, &stellar, &pass_state.soroban, &tx_svc)
                 .await
         })
         .await;
