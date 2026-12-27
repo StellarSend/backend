@@ -1,7 +1,7 @@
 use crate::{
     error::AppResult,
     services::{
-        soroban::SorobanService, stellar::StellarService, subscription::SubscriptionService,
+        stellar::StellarService, subscription::SubscriptionService,
         transaction::TransactionService,
     },
     AppState,
@@ -22,11 +22,10 @@ use std::sync::Arc;
 pub async fn run_subscriptions(State(state): State<Arc<AppState>>) -> AppResult<Json<Value>> {
     let sub_svc = SubscriptionService::new(state.pool.clone());
     let stellar = StellarService::new(&state.config.horizon_url);
-    let soroban = SorobanService::new(&state.config.soroban_rpc_url);
     let tx_svc = TransactionService::new(state.pool.clone());
 
     let summary = sub_svc
-        .run_due_executions(&state.config, &stellar, &soroban, &tx_svc)
+        .run_due_executions(&state.config, &stellar, &state.soroban, &tx_svc)
         .await?;
 
     Ok(Json(json!({ "success": true, "data": summary })))
