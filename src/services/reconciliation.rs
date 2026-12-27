@@ -5,11 +5,15 @@ use crate::{
 };
 use chrono::{DateTime, Duration, Utc};
 use sqlx::PgPool;
+use std::future::Future;
 
 /// How many distinct stuck hashes to resolve per sweep — mirrors
 /// `SubscriptionService::run_due_executions`' `KEEPER_BATCH_LIMIT` pattern
 /// so a single pass can't run unbounded.
 const RECONCILIATION_BATCH_LIMIT: i64 = 50;
+
+/// Fixed singleton row id in `reconciliation_checkpoints`.
+const CHECKPOINT_ROW_ID: i16 = 1;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ReconciliationSummary {
@@ -17,6 +21,9 @@ pub struct ReconciliationSummary {
     pub resolved_completed: usize,
     pub resolved_failed: usize,
     pub still_unconfirmed: usize,
+    pub errors: usize,
+    pub resumed_from: Option<String>,
+    pub next_cursor: Option<String>,
 }
 
 /// Recovers `transactions.status` from the two failure modes
@@ -34,6 +41,11 @@ pub struct ReconciliationSummary {
 /// Both converge the same way: look the transaction's precomputed hash up
 /// on Horizon directly and trust *that* over our own uncertain local
 /// state, rather than ever guessing.
+///
+/// Progress is checkpointed after each hash in `reconciliation_checkpoints`
+/// (#179) so a partial pass resumes right after the last processed hash on
+/// the next sweep instead of restarting from the beginning, wrapping back
+/// to `NULL` once the end of the ordered hash range is reached.
 pub struct ReconciliationService {
     pool: PgPool,
 }
@@ -44,14 +56,14 @@ impl ReconciliationService {
     }
 
     /// Finds transaction rows stuck in a non-terminal state with a known
-    /// hash, older than `stale_after`, and converges each distinct hash's
-    /// rows to their true on-chain outcome.
+    /// hash, older than `stale_after`, resuming after the persisted
+    /// checkpoint cursor and converging each distinct hash's rows to their
+    /// true on-chain outcome.
     pub async fn reconcile_stuck_transactions(
         &self,
         stellar: &StellarService,
         stale_after: Duration,
     ) -> AppResult<ReconciliationSummary> {
-        let mut summary = ReconciliationSummary::default();
         let cutoff: DateTime<Utc> = Utc::now() - stale_after;
 
         // FOR UPDATE SKIP LOCKED (mirroring
@@ -59,6 +71,18 @@ impl ReconciliationService {
         // sweep, or a second server instance running the same loop, simply
         // skips rows another pass already grabbed instead of racing it.
         let mut tx = self.pool.begin().await?;
+        let resumed_from: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT last_processed_hash
+            FROM reconciliation_checkpoints
+            WHERE id = $1
+            "#,
+        )
+        .bind(CHECKPOINT_ROW_ID)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+
         let stuck_hashes: Vec<String> = sqlx::query_scalar(
             r#"
             SELECT DISTINCT stellar_tx_hash
@@ -66,24 +90,28 @@ impl ReconciliationService {
             WHERE status IN ('pending', 'submitted_unconfirmed')
               AND stellar_tx_hash IS NOT NULL
               AND updated_at < $1
+              AND ($2::text IS NULL OR stellar_tx_hash > $2)
             ORDER BY stellar_tx_hash
-            LIMIT $2
+            LIMIT $3
             FOR UPDATE SKIP LOCKED
             "#,
         )
         .bind(cutoff)
+        .bind(resumed_from.as_deref())
         .bind(RECONCILIATION_BATCH_LIMIT)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
 
-        summary.considered = stuck_hashes.len();
-
-        for hash in stuck_hashes {
-            let horizon_result = stellar.fetch_transaction(&hash).await;
-
-            match resolve_from_horizon_result(&horizon_result) {
-                Some(status) => {
+        let pool = self.pool.clone();
+        reconcile_batch_with_cursor(
+            &stuck_hashes,
+            resumed_from,
+            RECONCILIATION_BATCH_LIMIT as usize,
+            |hash| async move { stellar.fetch_transaction(&hash).await },
+            |hash, status| {
+                let pool = pool.clone();
+                async move {
                     sqlx::query(
                         r#"
                         UPDATE transactions
@@ -94,20 +122,115 @@ impl ReconciliationService {
                     )
                     .bind(&hash)
                     .bind(&status)
-                    .execute(&self.pool)
+                    .execute(&pool)
                     .await?;
-
-                    match status {
-                        TransactionStatus::Completed => summary.resolved_completed += 1,
-                        _ => summary.resolved_failed += 1,
-                    }
+                    Ok(())
                 }
-                None => summary.still_unconfirmed += 1,
-            }
+            },
+            |cursor| {
+                let pool = self.pool.clone();
+                async move { save_checkpoint(&pool, cursor.as_deref()).await }
+            },
+        )
+        .await
+    }
+}
+
+async fn save_checkpoint(pool: &PgPool, cursor: Option<&str>) -> AppResult<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO reconciliation_checkpoints (id, last_processed_hash, updated_at)
+        VALUES ($1, $2, NOW())
+        ON CONFLICT (id) DO UPDATE
+        SET last_processed_hash = EXCLUDED.last_processed_hash,
+            updated_at = NOW()
+        "#,
+    )
+    .bind(CHECKPOINT_ROW_ID)
+    .bind(cursor)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Decide the cursor value to store after a batch finishes without aborting.
+///
+/// A full batch (`batch_len == batch_limit`) keeps the cursor at the last
+/// processed hash so the next sweep advances to the following page instead of
+/// starving later hashes. A short or empty batch reached the end of the
+/// ordered set, so reset to `None` to retry earlier unconfirmed/errored rows.
+fn next_cursor_after_sweep(
+    processed_last: Option<&str>,
+    batch_len: usize,
+    batch_limit: usize,
+) -> Option<String> {
+    if batch_len < batch_limit {
+        None
+    } else {
+        processed_last.map(str::to_owned)
+    }
+}
+
+/// Process a page of stuck hashes while checkpointing progress after every
+/// hash. Per-hash DB update errors are counted and logged so remaining hashes
+/// still complete; checkpoint persistence errors propagate immediately while
+/// leaving the previous hash safely persisted for resumption.
+async fn reconcile_batch_with_cursor<FLookup, FutLookup, FApply, FutApply, FSave, FutSave>(
+    stuck_hashes: &[String],
+    resumed_from: Option<String>,
+    batch_limit: usize,
+    mut lookup: FLookup,
+    mut apply_status: FApply,
+    mut save_cursor: FSave,
+) -> AppResult<ReconciliationSummary>
+where
+    FLookup: FnMut(String) -> FutLookup,
+    FutLookup: Future<Output = AppResult<HorizonTransaction>>,
+    FApply: FnMut(String, TransactionStatus) -> FutApply,
+    FutApply: Future<Output = AppResult<()>>,
+    FSave: FnMut(Option<String>) -> FutSave,
+    FutSave: Future<Output = AppResult<()>>,
+{
+    let mut summary = ReconciliationSummary {
+        considered: stuck_hashes.len(),
+        resumed_from: resumed_from.clone(),
+        ..ReconciliationSummary::default()
+    };
+
+    for hash in stuck_hashes {
+        let horizon_result = lookup(hash.clone()).await;
+
+        match resolve_from_horizon_result(&horizon_result) {
+            Some(status) => match apply_status(hash.clone(), status.clone()).await {
+                Ok(()) => match status {
+                    TransactionStatus::Completed => summary.resolved_completed += 1,
+                    _ => summary.resolved_failed += 1,
+                },
+                Err(err) => {
+                    summary.errors += 1;
+                    tracing::warn!(
+                        stellar_tx_hash = %hash,
+                        error = %err,
+                        "Failed to persist reconciled transaction status — continuing sweep"
+                    );
+                }
+            },
+            None => summary.still_unconfirmed += 1,
         }
 
-        Ok(summary)
+        // Persist the cursor after each hash so a later failure/restart
+        // resumes right after this hash instead of restarting from the top.
+        save_cursor(Some(hash.clone())).await?;
     }
+
+    let last_hash = stuck_hashes.last().map(String::as_str);
+    let next_cursor = next_cursor_after_sweep(last_hash, stuck_hashes.len(), batch_limit);
+    if next_cursor.is_none() && (resumed_from.is_some() || last_hash.is_some()) {
+        save_cursor(None).await?;
+    }
+    summary.next_cursor = next_cursor;
+
+    Ok(summary)
 }
 
 /// Pure decision: given Horizon's answer for a stuck hash, decide the
@@ -177,6 +300,199 @@ mod tests {
         let result: AppResult<HorizonTransaction> =
             Err(AppError::HorizonError("503 Service Unavailable".into()));
         assert_eq!(resolve_from_horizon_result(&result), None);
+    }
+
+    #[test]
+    fn next_cursor_advances_on_full_batch_and_wraps_on_short_or_empty_batch() {
+        assert_eq!(
+            next_cursor_after_sweep(Some("hash_b"), 2, 2),
+            Some("hash_b".into())
+        );
+        assert_eq!(next_cursor_after_sweep(Some("hash_b"), 2, 5), None);
+        assert_eq!(next_cursor_after_sweep(None, 0, 5), None);
+    }
+
+    #[tokio::test]
+    async fn resumes_after_midway_checkpoint_failure_without_reprocessing_completed_hashes() {
+        use std::sync::{Arc, Mutex};
+
+        let all_hashes = vec![
+            "001".to_string(),
+            "002".to_string(),
+            "003".to_string(),
+            "004".to_string(),
+        ];
+        let checkpoint = Arc::new(Mutex::new(None::<String>));
+        let fetched = Arc::new(Mutex::new(Vec::<String>::new()));
+        let applied = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        // Pass 1 fails while persisting the checkpoint for hash "003".
+        // Hashes "001" and "002" complete and advance the checkpoint to "002".
+        let first_err = {
+            let checkpoint = checkpoint.clone();
+            let fetched = fetched.clone();
+            let applied = applied.clone();
+            reconcile_batch_with_cursor(
+                &all_hashes,
+                None,
+                50,
+                |hash| {
+                    let fetched = fetched.clone();
+                    async move {
+                        fetched.lock().unwrap().push(hash.clone());
+                        Ok(horizon_tx(true))
+                    }
+                },
+                |hash, _status| {
+                    let applied = applied.clone();
+                    async move {
+                        applied.lock().unwrap().push(hash);
+                        Ok(())
+                    }
+                },
+                |cursor| {
+                    let checkpoint = checkpoint.clone();
+                    async move {
+                        if cursor.as_deref() == Some("003") {
+                            return Err(AppError::Internal(anyhow::anyhow!(
+                                "simulated checkpoint write failure"
+                            )));
+                        }
+                        *checkpoint.lock().unwrap() = cursor;
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .expect_err("simulated midway failure should abort pass 1")
+        };
+        assert!(matches!(first_err, AppError::Internal(_)));
+        assert_eq!(checkpoint.lock().unwrap().as_deref(), Some("002"));
+
+        // Pass 2 resumes strictly after the saved checkpoint ("002").
+        let resume_cursor = checkpoint.lock().unwrap().clone();
+        let remaining: Vec<String> = all_hashes
+            .into_iter()
+            .filter(|h| resume_cursor.as_deref().is_none_or(|c| h.as_str() > c))
+            .collect();
+        assert_eq!(remaining, vec!["003", "004"]);
+
+        fetched.lock().unwrap().clear();
+        applied.lock().unwrap().clear();
+
+        let summary = reconcile_batch_with_cursor(
+            &remaining,
+            resume_cursor,
+            50,
+            |hash| {
+                let fetched = fetched.clone();
+                async move {
+                    fetched.lock().unwrap().push(hash);
+                    Ok(horizon_tx(true))
+                }
+            },
+            |hash, _status| {
+                let applied = applied.clone();
+                async move {
+                    applied.lock().unwrap().push(hash);
+                    Ok(())
+                }
+            },
+            |cursor| {
+                let checkpoint = checkpoint.clone();
+                async move {
+                    *checkpoint.lock().unwrap() = cursor;
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect("resumed pass should finish cleanly");
+
+        assert_eq!(*fetched.lock().unwrap(), vec!["003", "004"]);
+        assert_eq!(*applied.lock().unwrap(), vec!["003", "004"]);
+        assert_eq!(summary.resumed_from.as_deref(), Some("002"));
+        assert_eq!(summary.resolved_completed, 2);
+        assert_eq!(summary.errors, 0);
+        // Reached tail (2 < 50), so checkpoint wraps back to None.
+        assert_eq!(summary.next_cursor, None);
+        assert_eq!(*checkpoint.lock().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn per_hash_update_error_does_not_abort_remaining_hashes_in_full_page() {
+        use std::sync::{Arc, Mutex};
+
+        let page = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let saved_cursors = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+
+        let summary = reconcile_batch_with_cursor(
+            &page,
+            None,
+            3,
+            |hash| async move {
+                if hash == "c" {
+                    Err(AppError::NotFound("not yet indexed".into()))
+                } else {
+                    Ok(horizon_tx(true))
+                }
+            },
+            |hash, _status| async move {
+                if hash == "b" {
+                    Err(AppError::Internal(anyhow::anyhow!("transient db error")))
+                } else {
+                    Ok(())
+                }
+            },
+            |cursor| {
+                let saved_cursors = saved_cursors.clone();
+                async move {
+                    saved_cursors.lock().unwrap().push(cursor);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect("per-hash update error should be isolated");
+
+        assert_eq!(summary.considered, 3);
+        assert_eq!(summary.resolved_completed, 1);
+        assert_eq!(summary.errors, 1);
+        assert_eq!(summary.still_unconfirmed, 1);
+        // Full page (3 == 3) keeps cursor at "c" so the next pass advances past this page.
+        assert_eq!(summary.next_cursor.as_deref(), Some("c"));
+        assert_eq!(
+            *saved_cursors.lock().unwrap(),
+            vec![Some("a".into()), Some("b".into()), Some("c".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_tail_after_cursor_resets_checkpoint_to_none() {
+        use std::sync::{Arc, Mutex};
+
+        let saved = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let summary = reconcile_batch_with_cursor(
+            &[],
+            Some("zzz".into()),
+            50,
+            |_hash| async move { unreachable!() },
+            |_hash, _status| async move { unreachable!() },
+            |cursor| {
+                let saved = saved.clone();
+                async move {
+                    saved.lock().unwrap().push(cursor);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect("empty tail should reset checkpoint");
+
+        assert_eq!(summary.considered, 0);
+        assert_eq!(summary.resumed_from.as_deref(), Some("zzz"));
+        assert_eq!(summary.next_cursor, None);
+        assert_eq!(*saved.lock().unwrap(), vec![None]);
     }
 }
 

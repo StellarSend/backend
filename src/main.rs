@@ -371,12 +371,15 @@ async fn run_batch_reconciliation_loop(state: Arc<AppState>) {
 
         match pass_result {
             Ok(Ok(summary)) => {
-                if summary.considered > 0 {
+                if summary.considered > 0 || summary.resumed_from.is_some() {
                     tracing::info!(
                         considered = summary.considered,
                         resolved_completed = summary.resolved_completed,
                         resolved_failed = summary.resolved_failed,
                         still_unconfirmed = summary.still_unconfirmed,
+                        errors = summary.errors,
+                        resumed_from = ?summary.resumed_from,
+                        next_cursor = ?summary.next_cursor,
                         "Batch reconciliation pass complete"
                     );
                 }
